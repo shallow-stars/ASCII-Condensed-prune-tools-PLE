@@ -1,6 +1,6 @@
 """Verify a pruned GGUF against its source. Non-zero exit on any failure.
 
-  python verify_prune.py SRC.gguf DST.gguf [--policy P1|P2|P1M|P1G]
+  python verify_prune.py SRC.gguf DST.gguf [--policy P1|P2|P1M|P1G] [--prefix]
 
 Structural checks always run: kept tokens exist in the source and keep their
 order, token_type follows its token, specials and all 256 byte-fallback tokens
@@ -12,6 +12,10 @@ match their source rows.
 implemented the policy asked for. A prune run with the wrong --policy produces
 a perfectly consistent file containing the wrong tokens and passes everything
 else, so this replays build_keep against the source and demands an exact match.
+
+--prefix mirrors the prune's id-prefix cut: the kept set becomes ids [0, K)
+plus the specials behind the cut (K = the policy's kept-normal count), and
+the PLE eos/image token ids must have followed the specials.
 """
 import argparse
 import hashlib
@@ -27,6 +31,7 @@ from vocab_audit import bytes_to_unicode
 
 VOCAB = ("token_embd.weight", "output.weight")
 BPE_MODELS = {"gpt2", "bpe"}
+PLE_ID_SUFFIXES = (".ple.eos_token_id", ".ple.image_token_id")
 
 ap = argparse.ArgumentParser(description=__doc__,
                              formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -38,6 +43,9 @@ ap.add_argument("--keep-chars", default="", metavar="STR",
                 help="must match the --keep-chars the prune was run with")
 ap.add_argument("--drop-chars", default="", metavar="STR",
                 help="must match the --drop-chars the prune was run with")
+ap.add_argument("--prefix", action="store_true",
+                help="prune was run with --prefix: kept set is ids [0,K) "
+                     "unchanged plus the specials behind the cut")
 args = ap.parse_args()
 
 A, B = GGUFReader(args.src), GGUFReader(args.dst)
@@ -142,6 +150,27 @@ for k in ("tokenizer.ggml.bos_token_id", "tokenizer.ggml.eos_token_id",
         else:
             chk(ta[oa] == tb[ob], f"{k}: {oa}->{ob} both = {ta[oa]!r}")
 
+print("== ple ids ==")
+ple_ids = [k for k in A.fields if k.endswith(PLE_ID_SUFFIXES)]
+if not ple_ids:
+    print("  (none)")
+for k in ple_ids:
+    if k not in B.fields:
+        chk(False, f"{k} missing in dst")
+        continue
+    oa, ob = int(A.fields[k].contents()), int(B.fields[k].contents())
+    if not (0 <= oa < na and 0 <= ob < nb):
+        chk(False, f"{k}: id out of range ({oa} -> {ob})")
+    else:
+        chk(ta[oa] == tb[ob], f"{k}: {oa}->{ob} both = {ta[oa]!r}")
+
+print("== split ==")
+split_keys = [k for k in A.fields if k.startswith("split.")]
+if not split_keys:
+    print("  (single shard)")
+for k in split_keys:
+    chk(k in B.fields and contents(A, k) == contents(B, k), f"{k} preserved")
+
 ma, mb = strs(A, "tokenizer.ggml.merges"), strs(B, "tokenizer.ggml.merges")
 print("== merges ==")
 if ma is None:
@@ -161,7 +190,8 @@ else:
 print("== metadata ==")
 meta = ["tokenizer.chat_template", "general.architecture", "tokenizer.ggml.pre",
         "tokenizer.ggml.model", "general.name", "general.file_type"]
-meta += [k for k in A.fields if k.startswith(arch + ".") and "vocab" not in k]
+meta += [k for k in A.fields if k.startswith(arch + ".") and "vocab" not in k
+         and not k.endswith(PLE_ID_SUFFIXES)]
 for k in meta:
     if k in A.fields:
         chk(contents(A, k) == contents(B, k), f"{k} preserved")
@@ -231,8 +261,17 @@ else:
     label = args.policy
     if args.keep_chars or args.drop_chars:
         label += f" +{args.keep_chars!r} -{args.drop_chars!r}"
-    print(f"  replayed {label}: expects {len(expected)} tokens")
+    if args.prefix:
+        K = sum(1 for i in expected if tya[i] == 1)
+        expected = list(range(K)) + [i for i in expected if tya[i] != 1]
+        print(f"  replayed {label}: prefix cut K={K} "
+              f"(policy keeps {K} normal tokens), expects {len(expected)} tokens")
+    else:
+        print(f"  replayed {label}: expects {len(expected)} tokens")
     print("  breakdown:", {k: v for k, v in stats.items() if v})
+    if args.prefix and not missing:
+        chk(all(keep[i] == i for i in range(min(K, len(keep)))),
+            f"ids [0,{K}) are bit-identical to the source (no renumbering)")
     if keep == expected:
         chk(True, f"kept set is exactly what policy {args.policy} specifies")
     else:
