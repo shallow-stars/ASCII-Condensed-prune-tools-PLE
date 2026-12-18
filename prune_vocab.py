@@ -17,6 +17,16 @@ Nothing here is architecture-specific; metadata is copied key by key. The one
 requirement is tokenizer.ggml.model = gpt2/bpe. An SPM vocab stores pieces as
 raw UTF-8 with a U+2581 marker, so the GPT-2 byte reversal would produce wrong
 bytes rather than fail - hence the guard in main().
+
+--prefix is the PLE-safe mode. Models with a PLE n-gram subsystem (qwen4exp
+and friends) address a hash-embedded table by hash(window of token ids), so
+renumbering vocab ids invalidates rows the table was trained against. The
+default prune renumbers everything and refuses such models; --prefix instead
+keeps ids [0, K) exactly where they are - K = the number of normal tokens the
+policy keeps - and moves the specials (all of which live at the tail) to
+[K, K + n_specials). Dropped text re-encodes through the byte fallback, ids
+[0, 255], which the prefix always contains. A token below the cut must stay
+producible from ids below the cut; that is checked before anything is written.
 """
 import argparse
 import os
@@ -77,6 +87,8 @@ ID_KEYS = ("tokenizer.ggml.bos_token_id", "tokenizer.ggml.eos_token_id",
            "tokenizer.ggml.padding_token_id", "tokenizer.ggml.unknown_token_id",
            "tokenizer.ggml.seperator_token_id", "tokenizer.ggml.eot_token_id",
            "tokenizer.ggml.eom_token_id")
+# PLE keys that hold vocab ids and must follow the specials when they move.
+PLE_ID_SUFFIXES = (".ple.eos_token_id", ".ple.image_token_id")
 
 EXTRA_SETS = {"P1M": P1M_EXTRA, "P1G": P1G_EXTRA}
 
@@ -152,6 +164,46 @@ def build_keep(pieces, ttypes, policy, keep_chars="", drop_chars=""):
     return sorted(keep), stats
 
 
+def check_prefix_producible(pieces, ttypes, triples, K):
+    """Every kept id t < K must be derivable using only ids < K.
+
+    f(t) = min over BPE derivations of t of the largest intermediate
+    merge-product id (byte tokens need no intermediates; specials are always
+    available, so they contribute nothing). safe(K) iff f(t) < K or t is
+    never mergeable. Fixed-point relaxation, one pass per merge level.
+    """
+    n = len(pieces)
+    INF = float("inf")
+    f = [INF] * n
+    for i, p in enumerate(pieces):
+        raw = token_bytes(p)
+        if raw is not None and len(raw) == 1:
+            f[i] = 0
+    is_norm = [t == 1 for t in ttypes]
+    for _ in range(100):
+        changed = False
+        for pa, pb, pp in triples:
+            if not is_norm[pp]:
+                continue
+            a = f[pa] if is_norm[pa] else -1.0
+            b = f[pb] if is_norm[pb] else -1.0
+            if a == INF or b == INF:
+                continue
+            cand = max(a, b)
+            if cand < f[pp]:
+                f[pp] = cand
+                changed = True
+        if not changed:
+            break
+    bad = [t for t in range(K) if f[t] != INF and f[t] >= K]
+    if bad:
+        raise SystemExit(
+            f"prefix cut at K={K} is not producible: {len(bad)} kept tokens "
+            f"need an intermediate merge id >= K (first: id {bad[0]} "
+            f"{pieces[bad[0]]!r}, f={f[bad[0]]})")
+    print(f"  producibility: all {K} kept ids derivable below the cut")
+
+
 def main():
     utf8_console()
     ap = argparse.ArgumentParser()
@@ -163,6 +215,10 @@ def main():
                     help="extra characters to keep, e.g. --keep-chars 'πλΩ'")
     ap.add_argument("--drop-chars", default="", metavar="STR",
                     help="characters to remove from the policy set")
+    ap.add_argument("--prefix", action="store_true",
+                    help="PLE-safe prefix cut: keep ids [0,K) unchanged, move "
+                         "the specials to [K, K+n_specials). K = the number "
+                         "of normal tokens the policy keeps")
     a = ap.parse_args()
 
     if os.path.abspath(a.src) == os.path.abspath(a.dst):
@@ -175,6 +231,17 @@ def main():
     if model not in ("gpt2", "bpe"):
         raise SystemExit(f"tokenizer.ggml.model is {model!r}; this needs a "
                          f"byte-level BPE vocab (gpt2/bpe)")
+
+    arch = r.fields["general.architecture"].contents()
+    ple_prefix = f"{arch}.ple."
+    ple_keys = [k for k in r.fields if k.startswith(ple_prefix)]
+    if ple_keys and not a.prefix:
+        raise SystemExit(
+            f"{arch} has a PLE n-gram hash-embedding subsystem "
+            f"({len(ple_keys)} {ple_prefix}* keys); its table rows are "
+            f"addressed by hash(token_id), so renumbering vocab ids "
+            f"invalidates them and the model generates garbage. Use "
+            f"--prefix for an id-preserving cut.")
 
     tf = r.fields["tokenizer.ggml.tokens"]
     n_vocab = len(tf.data)
@@ -193,7 +260,27 @@ def main():
                          "substring closure and byte fallback")
 
     keep, stats = build_keep(pieces, ttypes, a.policy, a.keep_chars, a.drop_chars)
-    old2new = {o: i for i, o in enumerate(keep)}
+    if a.prefix:
+        # ID-prefix cut: K = the policy's kept-normal count; ids [0, K) stay
+        # exactly where they are, the specials (all at the tail) move behind
+        # the cut. The policy's per-token verdicts are discarded - only its
+        # size sets the cut - because the keep-set must be a contiguous id
+        # prefix for the PLE table to stay valid.
+        specials = [i for i in keep if ttypes[i] != 1]
+        K = sum(1 for i in keep if ttypes[i] == 1)
+        if any(s < K for s in specials):
+            raise SystemExit(
+                f"a special token id ({min(s for s in specials if s < K)}) "
+                f"sits below the cut K={K}; prefix cut needs all specials at "
+                f"or above the cut")
+        keep = list(range(K)) + specials
+        old2new = {i: i for i in range(K)}
+        old2new.update({s: K + j for j, s in enumerate(specials)})
+        print(f"prefix cut: K={K} (policy keeps {K} normal tokens); "
+              f"ids [0,{K}) unchanged, {len(specials)} specials -> "
+              f"[{K},{K + len(specials)})")
+    else:
+        old2new = {o: i for i, o in enumerate(keep)}
     n_new = len(keep)
     label = a.policy
     if a.keep_chars or a.drop_chars:
@@ -210,21 +297,31 @@ def main():
 
     keep_pieces = {pieces[i] for i in keep}
 
-    # A merge survives only if both parents and the product do.
+    # A merge survives only if both parents and the product do. triples keeps
+    # every merge whose three pieces resolve to ids, for the prefix-mode
+    # producibility check below.
     new_merges = None
+    triples = []
     if "tokenizer.ggml.merges" in r.fields:
         mf = r.fields["tokenizer.ggml.merges"]
         n_merges = len(mf.data)
         new_merges = []
+        pid = {}
+        for i, p in enumerate(pieces):
+            pid.setdefault(p, i)
         for i in range(n_merges):
             m = field_str(mf, i)
             l, _, rr = m.partition(" ")
             if l in keep_pieces and rr in keep_pieces and (l + rr) in keep_pieces:
                 new_merges.append(m)
+            pa, pb, pp = pid.get(l), pid.get(rr), pid.get(l + rr)
+            if pa is not None and pb is not None and pp is not None:
+                triples.append((pa, pb, pp))
         print(f"  merges {n_merges} -> {len(new_merges)} "
               f"(dropped {n_merges-len(new_merges)})")
+        if a.prefix:
+            check_prefix_producible(pieces, ttypes, triples, K)
 
-    arch = r.fields["general.architecture"].contents()
     w = GGUFWriter(a.dst, arch, use_temp_file=False)
 
     new_types = [ttypes[i] for i in keep]
@@ -242,6 +339,14 @@ def main():
             w.add_key_value(key, new_merges,
                             GGUFValueType.ARRAY, GGUFValueType.STRING)
         elif key in ID_KEYS:
+            old = int(f.contents())
+            if old not in old2new:
+                raise SystemExit(f"{key}={old} was pruned")
+            print(f"  remap {key}: {old} -> {old2new[old]}")
+            w.add_key_value(key, old2new[old], vt)
+        elif a.prefix and key.endswith(PLE_ID_SUFFIXES):
+            # PLE eos/image token ids point at specials; they must follow the
+            # renumbering or the EOS window-reset reads the wrong row.
             old = int(f.contents())
             if old not in old2new:
                 raise SystemExit(f"{key}={old} was pruned")
